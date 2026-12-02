@@ -27,51 +27,60 @@ func TestNewWriterClient(t *testing.T) {
 		wantErr bool
 	}{
 		{
-			name: "valid config",
+			name: "PLAIN: valid credentials",
 			config: kafka.Config{
-				Topic:        "abcd",
-				SASLUsername: "user",
-				SASLPassword: flagext.SecretWithValue("password"),
+				Topic:         "abcd",
+				SASLUsername:  "user",
+				SASLPassword:  flagext.SecretWithValue("password"),
+				SASLMechanism: kafka.SASLMechanismPlain,
 				WriterConfig: kafka.ClientConfig{
 					Address:  addr,
 					ClientID: "writer",
 				},
-				WriteTimeout: time.Second,
+				WriteTimeout:                         time.Second,
+				ProducerMaxInflightRequestsPerBroker: 20,
+				ProducerLinger:                       50 * time.Millisecond,
 			},
 			wantErr: false,
 		},
 		{
-			name: "wrong password",
+			name: "PLAIN: wrong password",
 			config: kafka.Config{
 				WriterConfig: kafka.ClientConfig{
 					Address:  addr,
 					ClientID: "writer",
 				},
-				Topic:        "abcd",
-				WriteTimeout: time.Second,
-				SASLUsername: "user",
-				SASLPassword: flagext.SecretWithValue("wrong wrong wrong"),
+				Topic:                                "abcd",
+				WriteTimeout:                         time.Second,
+				SASLUsername:                         "user",
+				SASLPassword:                         flagext.SecretWithValue("wrong wrong wrong"),
+				SASLMechanism:                        kafka.SASLMechanismPlain,
+				ProducerMaxInflightRequestsPerBroker: 20,
+				ProducerLinger:                       50 * time.Millisecond,
 			},
 			wantErr: true,
 		},
 		{
-			name: "wrong username",
+			name: "PLAIN: wrong username",
 			config: kafka.Config{
 				WriterConfig: kafka.ClientConfig{
 					Address:  addr,
 					ClientID: "writer",
 				},
-				Topic:        "abcd",
-				WriteTimeout: time.Second,
-				SASLUsername: "wrong wrong wrong",
-				SASLPassword: flagext.SecretWithValue("password"),
+				Topic:                                "abcd",
+				WriteTimeout:                         time.Second,
+				SASLUsername:                         "wrong wrong wrong",
+				SASLPassword:                         flagext.SecretWithValue("password"),
+				SASLMechanism:                        kafka.SASLMechanismPlain,
+				ProducerMaxInflightRequestsPerBroker: 20,
+				ProducerLinger:                       50 * time.Millisecond,
 			},
 			wantErr: true,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client, err := NewWriterClient("test-client", tt.config, 10, log.NewNopLogger(), prometheus.NewRegistry())
+			client, err := NewWriterClient("test-client", tt.config, log.NewNopLogger(), prometheus.NewRegistry())
 			require.NoError(t, err)
 
 			err = client.Ping(context.Background())
@@ -87,7 +96,7 @@ func TestNewWriterClient(t *testing.T) {
 func TestProducer(t *testing.T) {
 	t.Run("no records", func(t *testing.T) {
 		_, kafkaCfg := testkafka.CreateCluster(t, 1, "test-topic")
-		client, err := NewWriterClient("test-client", kafkaCfg, 100, log.NewNopLogger(), prometheus.NewRegistry())
+		client, err := NewWriterClient("test-client", kafkaCfg, log.NewNopLogger(), prometheus.NewRegistry())
 		require.NoError(t, err)
 
 		producer := NewProducer("test-producer", client, 1024*1024, prometheus.NewRegistry())
@@ -98,7 +107,7 @@ func TestProducer(t *testing.T) {
 
 	t.Run("on context canceled", func(t *testing.T) {
 		_, kafkaCfg := testkafka.CreateCluster(t, 1, "test-topic")
-		client, err := NewWriterClient("test-client", kafkaCfg, 100, log.NewNopLogger(), prometheus.NewRegistry())
+		client, err := NewWriterClient("test-client", kafkaCfg, log.NewNopLogger(), prometheus.NewRegistry())
 		require.NoError(t, err)
 
 		producer := NewProducer("test-producer", client, 1024*1024, prometheus.NewRegistry())
@@ -120,7 +129,7 @@ func TestProducer(t *testing.T) {
 
 	t.Run("records are failed if total exceeds buffer size", func(t *testing.T) {
 		_, kafkaCfg := testkafka.CreateCluster(t, 1, "test-topic")
-		client, err := NewWriterClient("test-client", kafkaCfg, 100, log.NewNopLogger(), prometheus.NewRegistry())
+		client, err := NewWriterClient("test-client", kafkaCfg, log.NewNopLogger(), prometheus.NewRegistry())
 		require.NoError(t, err)
 
 		// Set a 1KB limit on buffered records.
@@ -150,10 +159,64 @@ func TestProducer(t *testing.T) {
 	})
 }
 
+func TestNewWriterClientSCRAMAuthentication(t *testing.T) {
+	tests := []struct {
+		name           string
+		mechanism      string
+		kfakeMechanism string
+		wantErr        bool
+	}{
+		{
+			name:           "SCRAM-SHA-256: valid credentials",
+			mechanism:      kafka.SASLMechanismScramSHA256,
+			kfakeMechanism: "SCRAM-SHA-256",
+			wantErr:        false,
+		},
+		{
+			name:           "SCRAM-SHA-512: valid credentials",
+			mechanism:      kafka.SASLMechanismScramSHA512,
+			kfakeMechanism: "SCRAM-SHA-512",
+			wantErr:        false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, addr := testkafka.CreateClusterWithoutCustomConsumerGroupsSupport(
+				t, 1, "test",
+				kfake.EnableSASL(),
+				kfake.Superuser(tt.kfakeMechanism, "user", "password"),
+			)
+
+			cfg := kafka.Config{
+				Topic:                                "abcd",
+				SASLUsername:                         "user",
+				SASLPassword:                         flagext.SecretWithValue("password"),
+				SASLMechanism:                        tt.mechanism,
+				WriterConfig:                         kafka.ClientConfig{Address: addr, ClientID: "writer"},
+				WriteTimeout:                         time.Second,
+				ProducerMaxInflightRequestsPerBroker: 20,
+				ProducerLinger:                       50 * time.Millisecond,
+			}
+
+			client, err := NewWriterClient("test-client", cfg, log.NewNopLogger(), prometheus.NewRegistry())
+			require.NoError(t, err)
+			t.Cleanup(client.Close)
+
+			err = client.Ping(context.Background())
+			if tt.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestProducerWithInterceptor(t *testing.T) {
 	_, kafkaCfg := testkafka.CreateCluster(t, 1, "test-topic")
 
-	client, err := NewWriterClient("test-client", kafkaCfg, 100, log.NewNopLogger(), prometheus.NewRegistry())
+	client, err := NewWriterClient("test-client", kafkaCfg, log.NewNopLogger(), prometheus.NewRegistry())
 	require.NoError(t, err)
 
 	producer := NewProducer("test-producer", client, 1024*1024, prometheus.NewRegistry(),

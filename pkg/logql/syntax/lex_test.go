@@ -1,6 +1,7 @@
 package syntax
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"text/scanner"
@@ -102,8 +103,11 @@ func TestLex(t *testing.T) {
 		{`123.45`, []int{NUMBER}},
 		{`-123.45`, []int{SUB, NUMBER}},
 		{`123KB`, []int{BYTES}},
+		{`123PB`, []int{BYTES}},
+		{`123PiB`, []int{BYTES}},
 		// Skip -123KB: Negative bytes are explicitly not supported in the Lexer.
 		{`123ms`, []int{DURATION}},
+		{`1e6`, []int{NUMBER}},
 		{`-123ms`, []int{DURATION}},
 		{`34 + - 123`, []int{NUMBER, ADD, SUB, NUMBER}},
 		{`34 + -123`, []int{NUMBER, ADD, SUB, NUMBER}},
@@ -114,6 +118,27 @@ func TestLex(t *testing.T) {
 		{`{foo="bar"} | logfmt | bytes  < 1B`, []int{OPEN_BRACE, IDENTIFIER, EQ, STRING, CLOSE_BRACE, PIPE, LOGFMT, PIPE, IDENTIFIER, LT, BYTES}},
 		{`0b01`, []int{NUMBER}},
 		{`0b10`, []int{NUMBER}},
+		{`0x1A`, []int{NUMBER}},
+		{`0x1p3`, []int{NUMBER}},
+		{`0x1P3`, []int{NUMBER}},
+		{
+			`histogram_over_time(buckets(-1, 0.5, +Inf), {app="api"} | unwrap foo [5m]) by (path)`,
+			[]int{
+				HISTOGRAM_OVER_TIME, OPEN_PARENTHESIS, BUCKETS, OPEN_PARENTHESIS, SUB, NUMBER, COMMA, NUMBER, COMMA, ADD, IDENTIFIER, CLOSE_PARENTHESIS, COMMA,
+				OPEN_BRACE, IDENTIFIER, EQ, STRING, CLOSE_BRACE, PIPE, UNWRAP, IDENTIFIER, RANGE, CLOSE_PARENTHESIS, BY, OPEN_PARENTHESIS, IDENTIFIER, CLOSE_PARENTHESIS,
+			},
+		},
+		{
+			`histogram_fraction(-Inf, 0.005, histogram_count(x))`,
+			[]int{HISTOGRAM_FRACTION, OPEN_PARENTHESIS, SUB, IDENTIFIER, COMMA, NUMBER, COMMA, HISTOGRAM_COUNT, OPEN_PARENTHESIS, IDENTIFIER, CLOSE_PARENTHESIS, CLOSE_PARENTHESIS},
+		},
+		{`histogram_quantile(0.9, x)`, []int{HISTOGRAM_QUANTILE, OPEN_PARENTHESIS, NUMBER, COMMA, IDENTIFIER, CLOSE_PARENTHESIS}},
+		{`histogram_quantiles(x, "q", 0.5)`, []int{HISTOGRAM_QUANTILES, OPEN_PARENTHESIS, IDENTIFIER, COMMA, STRING, COMMA, NUMBER, CLOSE_PARENTHESIS}},
+		{`histogram_sum(x)`, []int{HISTOGRAM_SUM, OPEN_PARENTHESIS, IDENTIFIER, CLOSE_PARENTHESIS}},
+		{`histogram_avg(x)`, []int{HISTOGRAM_AVG, OPEN_PARENTHESIS, IDENTIFIER, CLOSE_PARENTHESIS}},
+		// The histogram function names are only keywords when a parenthesis follows.
+		{`{buckets="a"} | histogram_sum="b"`, []int{OPEN_BRACE, IDENTIFIER, EQ, STRING, CLOSE_BRACE, PIPE, IDENTIFIER, EQ, STRING}},
+		{`sum by (histogram_quantile, buckets) (x)`, []int{SUM, BY, OPEN_PARENTHESIS, IDENTIFIER, COMMA, IDENTIFIER, CLOSE_PARENTHESIS, OPEN_PARENTHESIS, IDENTIFIER, CLOSE_PARENTHESIS}},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			actual := []int{}
@@ -133,6 +158,25 @@ func TestLex(t *testing.T) {
 			}
 			require.Equal(t, tc.expected, actual)
 		})
+	}
+}
+
+func TestParse_UnexpectedCharacter(t *testing.T) {
+	for _, c := range []string{"!", "$", "@", "?", ";", "~", "&", `\`} {
+		for _, template := range []string{
+			`{foo="bar"} | json %[1]s = "x"`,
+			`{foo="bar"} | logfmt %[1]s = "x"`,
+			`{foo="bar"} | label_format %[1]s = baz`,
+			`{foo="bar"} | %[1]s = "x"`,
+			`{%[1]s = "x"}`,
+			`sum by (%[1]s) (rate({foo="bar"}[5m]))`,
+		} {
+			in := fmt.Sprintf(template, c)
+			t.Run(in, func(t *testing.T) {
+				_, err := ParseExpr(in)
+				require.ErrorContains(t, err, fmt.Sprintf("unexpected character %q", c))
+			})
+		}
 	}
 }
 

@@ -1,6 +1,7 @@
 package loghttp
 
 import (
+	"encoding/json"
 	"net/http"
 	"reflect"
 	"testing"
@@ -9,8 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/loki/v3/pkg/logproto"
-	"github.com/grafana/loki/v3/pkg/logql/syntax"
-	"github.com/grafana/loki/v3/pkg/querier/plan"
+	"github.com/grafana/loki/v3/pkg/querier/testutil"
 )
 
 func TestParseTailQuery(t *testing.T) {
@@ -40,9 +40,7 @@ func TestParseTailQuery(t *testing.T) {
 				DelayFor: 5,
 				Start:    time.Date(2017, 06, 10, 21, 42, 24, 760738998, time.UTC),
 				Limit:    1000,
-				Plan: &plan.QueryPlan{
-					AST: syntax.MustParseExpr(`{foo="bar"}`),
-				},
+				Plan:     testutil.MustPlan(`{foo="bar"}`),
 			}, false},
 	}
 	for _, tt := range tests {
@@ -59,4 +57,39 @@ func TestParseTailQuery(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDroppedStreamJSON(t *testing.T) {
+	for name, tc := range map[string]struct {
+		in       DroppedStream
+		expected string
+	}{
+		"with labels": {
+			in:       DroppedStream{Timestamp: time.Unix(0, 42), Labels: LabelSet{"b": "2", "a": "1\n"}},
+			expected: `{"timestamp":"42","labels":{"a":"1\n","b":"2"}}`,
+		},
+		"no labels": {
+			in:       DroppedStream{Timestamp: time.Unix(0, 42)},
+			expected: `{"timestamp":"42"}`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := json.Marshal(&tc.in)
+			require.NoError(t, err)
+			// Labels are marshalled in consistent order now.
+			require.Equal(t, tc.expected, string(data))
+
+			var out DroppedStream
+			require.NoError(t, json.Unmarshal(data, &out))
+			require.Equal(t, tc.in.Timestamp, out.Timestamp)
+			require.Equal(t, tc.in.Labels, out.Labels)
+		})
+	}
+
+	var out DroppedStream
+	require.Error(t, json.Unmarshal([]byte(`{"timestamp":42}`), &out))
+	require.Error(t, json.Unmarshal([]byte(`{"labels":{"a":"b"}}`), &out))
+	// Parsing is more lenient now
+	require.NoError(t, json.Unmarshal([]byte(`{"timestamp":"1","labels":null,"extra":[1]}`), &out))
+	require.Nil(t, out.Labels)
 }

@@ -8,6 +8,7 @@ import (
 	"math"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-kit/log/level"
@@ -17,7 +18,6 @@ import (
 	"github.com/grafana/loki/v3/pkg/logproto"
 	"github.com/grafana/loki/v3/pkg/storage/chunk"
 	"github.com/grafana/loki/v3/pkg/storage/stores/index/seriesvolume"
-	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper"
 	shipperindex "github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/index"
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/tsdb/index"
 	"github.com/grafana/loki/v3/pkg/util"
@@ -30,17 +30,17 @@ var ErrAlreadyOnDesiredVersion = errors.New("tsdb file already on desired versio
 // The caller owns the returned reader and must Close it.
 type GetRawFileReaderFunc func() (io.ReadSeekCloser, error)
 
-func OpenShippableTSDB(p string, mode indexshipper.IndexReaderMode) (shipperindex.Index, error) {
+func OpenShippableTSDB(p string, opts index.ReaderOptions) (shipperindex.Index, error) {
 	id, err := identifierFromPath(p)
 	if err != nil {
 		return nil, err
 	}
 
-	return NewShippableTSDBFile(id, mode)
+	return NewShippableTSDBFile(id, opts)
 }
 
 func RebuildWithVersion(ctx context.Context, path string, desiredVer int) (shipperindex.Index, error) {
-	indexFile, err := OpenShippableTSDB(path, indexshipper.IndexReaderModeMmap)
+	indexFile, err := OpenShippableTSDB(path, index.MmapOptions{})
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func RebuildWithVersion(ctx context.Context, path string, desiredVer int) (shipp
 
 	builder := NewBuilder(desiredVer)
 	err = indexFile.(*TSDBFile).Index.(*TSDBIndex).ForSeries(ctx, "", nil, 0, math.MaxInt64, func(lbls labels.Labels, fp model.Fingerprint, chks []index.ChunkMeta) (stop bool) {
-		builder.AddSeries(lbls.Copy(), fp, chks)
+		builder.AddSeries(lbls, fp, chks)
 		return false
 	}, labels.MustNewMatcher(labels.MatchEqual, "", ""))
 	if err != nil {
@@ -80,7 +80,7 @@ func RebuildWithVersion(ctx context.Context, path string, desiredVer int) (shipp
 	if err != nil {
 		return nil, err
 	}
-	return NewShippableTSDBFile(id, indexshipper.IndexReaderModeMmap)
+	return NewShippableTSDBFile(id, index.MmapOptions{})
 }
 
 // nolint
@@ -94,19 +94,78 @@ type TSDBFile struct {
 
 	// to sastisfy Reader() and Close() methods
 	getRawFileReader GetRawFileReaderFunc
+
+	// shard is the fingerprint range of the file when its name says it is one
+	// of several shards of its table (see SingleTenantTSDBIdentifier.Shard).
+	shard index.ShardAnnotation
 }
 
-func NewShippableTSDBFile(id Identifier, mode indexshipper.IndexReaderMode) (*TSDBFile, error) {
-	idx, getRawFileReader, err := NewTSDBIndexFromFile(id.Path(), mode)
+// FingerprintBounds returns the [from, through) fingerprint range the file
+// holds. An unsharded file holds every fingerprint.
+func (f *TSDBFile) FingerprintBounds() (model.Fingerprint, model.Fingerprint) {
+	if f.shard.IsSharded() {
+		return f.shard.GetFromThrough()
+	}
+	return 0, model.Fingerprint(math.MaxUint64)
+}
+
+func shardOfIdentifier(id Identifier) index.ShardAnnotation {
+	parsed, _ := ParseSingleTenantTSDBPath(filepath.Base(id.Name()))
+	return parsed.Shard
+}
+
+func NewShippableTSDBFile(id Identifier, opts index.ReaderOptions) (*TSDBFile, error) {
+	return newShippableTSDBFile(id, opts, nil, "")
+}
+
+func postingsObjectIdentity(indexCacheLocation, filePath, storagePrefix string) (string, bool) {
+	relative, err := filepath.Rel(indexCacheLocation, filePath)
+	if err != nil || !filepath.IsLocal(relative) {
+		return "", false
+	}
+	dir, filename := filepath.Split(relative)
+	dir, tenant := filepath.Split(filepath.Clean(dir))
+	if tenant == "." || filename == "" {
+		return "", false
+	}
+	if dir == "" {
+		// Common files live directly under the table directory. Tenant isolation
+		// comes from the matcher injected by MultiTenantIndex, not the file path.
+		return objectIdentity(storagePrefix, tenant, "", filename), true
+	}
+	parent, table := filepath.Split(filepath.Clean(dir))
+	if parent != "" || table == "." {
+		return "", false
+	}
+	return objectIdentity(storagePrefix, table, tenant, filename), true
+}
+
+func openShippableTSDBWithPostingsCache(p string, opts index.ReaderOptions, postingsCache *postingsCache, storagePrefix, indexCacheLocation string) (shipperindex.Index, error) {
+	id, err := identifierFromPath(p)
 	if err != nil {
 		return nil, err
 	}
+	identity, ok := postingsObjectIdentity(indexCacheLocation, p, storagePrefix)
+	if !ok {
+		postingsCache = nil
+	}
+	return newShippableTSDBFile(id, opts, postingsCache, identity)
+}
 
-	return &TSDBFile{
+func newShippableTSDBFile(id Identifier, opts index.ReaderOptions, postingsCache *postingsCache, identity string) (*TSDBFile, error) {
+	idx, getRawFileReader, err := NewTSDBIndexFromFile(id.Path(), opts)
+	if err != nil {
+		return nil, err
+	}
+	idx.setPostingsCache(postingsCache, identity)
+
+	file := &TSDBFile{
 		Identifier:       id,
 		Index:            idx,
 		getRawFileReader: getRawFileReader,
-	}, err
+	}
+	file.shard = shardOfIdentifier(id)
+	return file, err
 }
 
 func (f *TSDBFile) Close() error {
@@ -122,14 +181,22 @@ func (f *TSDBFile) Reader() (io.ReadSeekCloser, error) {
 // and translates the IndexReader to an Index implementation
 // It loads the file into memory and doesn't keep a file descriptor open
 type TSDBIndex struct {
-	reader      IndexReader
-	chunkFilter chunk.RequestChunkFilterer
+	reader        IndexReader
+	chunkFilterMu sync.Mutex
+	chunkFilter   chunk.RequestChunkFilterer
+	postingsCache *postingsCache
+	postingsID    string
+}
+
+func (i *TSDBIndex) setPostingsCache(c *postingsCache, identity string) {
+	i.postingsCache = c
+	i.postingsID = identity
 }
 
 // Return the index as well as the underlying raw file reader which isn't exposed as an index
 // method but is helpful for building an io.reader for the index shipper
-func NewTSDBIndexFromFile(location string, mode indexshipper.IndexReaderMode) (*TSDBIndex, GetRawFileReaderFunc, error) {
-	reader, err := openIndexFileReader(location, mode)
+func NewTSDBIndexFromFile(location string, opts index.ReaderOptions) (*TSDBIndex, GetRawFileReaderFunc, error) {
+	reader, err := opts.OpenReader(location)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -137,17 +204,6 @@ func NewTSDBIndexFromFile(location string, mode indexshipper.IndexReaderMode) (*
 	return NewTSDBIndex(reader), func() (io.ReadSeekCloser, error) {
 		return reader.RawFileReader()
 	}, nil
-}
-
-// openIndexFileReader constructs the configured index.Reader implementation
-// for the given file. An empty mode falls back to the default (mmap).
-func openIndexFileReader(location string, mode indexshipper.IndexReaderMode) (index.Reader, error) {
-	switch mode {
-	case indexshipper.IndexReaderModeStream:
-		return index.NewStreamFileReader(location)
-	default:
-		return index.NewMmapFileReader(location)
-	}
 }
 
 func NewTSDBIndex(reader IndexReader) *TSDBIndex {
@@ -166,18 +222,28 @@ func (i *TSDBIndex) Bounds() (model.Time, model.Time) {
 }
 
 func (i *TSDBIndex) SetChunkFilterer(chunkFilter chunk.RequestChunkFilterer) {
+	i.chunkFilterMu.Lock()
 	i.chunkFilter = chunkFilter
+	i.chunkFilterMu.Unlock()
 }
 
-// fn must NOT capture it's arguments. They're reused across series iterations and returned to
-// a pool after completion.
+func (i *TSDBIndex) getChunkFilter() chunk.RequestChunkFilterer {
+	i.chunkFilterMu.Lock()
+	f := i.chunkFilter
+	i.chunkFilterMu.Unlock()
+	return f
+}
+
+// fn must NOT capture the chunks. They're reused across series iterations and returned to
+// a pool after completion. The labels may be retained, even after the index is closed (see
+// index.SeriesScan.Series); the compactor relies on this to avoid copying them.
 // Iteration will stop if the callback returns true.
 // Accepts a userID argument in order to implement `Index` interface, but since this is a single tenant index,
 // it is ignored (it's enforced elsewhere in index selection)
 func (i *TSDBIndex) ForSeries(ctx context.Context, _ string, fpFilter index.FingerprintFilter, from model.Time, through model.Time, fn func(labels.Labels, model.Fingerprint, []index.ChunkMeta) (stop bool), matchers ...*labels.Matcher) error {
 	var filterer chunk.Filterer
-	if i.chunkFilter != nil {
-		filterer = i.chunkFilter.ForRequest(ctx)
+	if f := i.getChunkFilter(); f != nil {
+		filterer = f.ForRequest(ctx)
 	}
 	return i.forSeriesAndLabels(ctx, fpFilter, filterer, from, through, fn, matchers...)
 }
@@ -190,8 +256,11 @@ func (i *TSDBIndex) forSeriesAndLabels(ctx context.Context, fpFilter index.Finge
 	defer func() { ChunkMetasPool.Put(chks) }()
 
 	return i.forPostings(ctx, fpFilter, from, through, matchers, func(p index.Postings) error {
+		scan := i.reader.NewSeriesScan()
+		defer scan.Close()
+
 		for p.Next() {
-			hash, err := i.reader.Series(p.At(), int64(from), int64(through), &ls, &chks)
+			hash, err := scan.Series(p.At(), int64(from), int64(through), &ls, &chks, nil)
 			if err != nil {
 				return err
 			}
@@ -215,19 +284,41 @@ func (i *TSDBIndex) forSeriesAndLabels(ctx context.Context, fpFilter index.Finge
 }
 
 // Same as ForSeries, but the callback fn does not take a Labels parameter.
-func (i *TSDBIndex) forSeriesNoLabels(ctx context.Context, fpFilter index.FingerprintFilter, from model.Time, through model.Time, fn func(model.Fingerprint, []index.ChunkMeta) (stop bool), matchers ...*labels.Matcher) error {
+// If filterer is non-nil, it is applied to each series, only decoding the labels needed by the filterer.
+func (i *TSDBIndex) forSeriesNoLabels(ctx context.Context, fpFilter index.FingerprintFilter, filterer chunk.Filterer, from model.Time, through model.Time, fn func(model.Fingerprint, []index.ChunkMeta) (stop bool), matchers ...*labels.Matcher) error {
 	chks := ChunkMetasPool.Get()
 	defer func() { ChunkMetasPool.Put(chks) }()
 
+	// Only decode labels needed by the filterer.
+	var (
+		lbls *labels.Labels
+		by   map[string]struct{}
+	)
+	if filterer != nil {
+		lbls = new(labels.Labels)
+		names := filterer.RequiredLabelNames()
+		by = make(map[string]struct{}, len(names))
+		for _, n := range names {
+			by[n] = struct{}{}
+		}
+	}
+
 	return i.forPostings(ctx, fpFilter, from, through, matchers, func(p index.Postings) error {
+		scan := i.reader.NewSeriesScan()
+		defer scan.Close()
+
 		for p.Next() {
-			hash, err := i.reader.Series(p.At(), int64(from), int64(through), nil, &chks)
+			hash, err := scan.Series(p.At(), int64(from), int64(through), lbls, &chks, by)
 			if err != nil {
 				return err
 			}
 
 			// skip series that belong to different shards
 			if fpFilter != nil && !fpFilter.Match(model.Fingerprint(hash)) {
+				continue
+			}
+
+			if filterer != nil && filterer.ShouldFilter(*lbls) {
 				continue
 			}
 
@@ -239,17 +330,32 @@ func (i *TSDBIndex) forSeriesNoLabels(ctx context.Context, fpFilter index.Finger
 	})
 }
 
+// forPostings calls fn with the postings matching matchers.
+// fn must not keep the postings as they are closed when fn returns.
 func (i *TSDBIndex) forPostings(
-	_ context.Context,
+	ctx context.Context,
 	fpFilter index.FingerprintFilter,
 	_, _ model.Time,
 	matchers []*labels.Matcher,
 	fn func(index.Postings) error,
 ) error {
-	p, err := PostingsForMatchers(i.reader, fpFilter, matchers...)
+	var p index.Postings
+	var err error
+	postingsCache, postingsID := i.postingsCache, i.postingsID
+	if postingsCache != nil {
+		p, err = postingsCache.cachedPostings(ctx, postingsKey(postingsID, matchers), func() (index.Postings, error) {
+			return PostingsForMatchers(i.reader, nil, matchers...)
+		})
+		if err == nil {
+			p = i.reader.ShardPostings(p, fpFilter)
+		}
+	} else {
+		p, err = PostingsForMatchers(i.reader, fpFilter, matchers...)
+	}
 	if err != nil {
 		return err
 	}
+	defer p.Close()
 	return fn(p)
 }
 
@@ -277,18 +383,10 @@ func (i *TSDBIndex) GetChunkRefs(ctx context.Context, userID string, from, throu
 	}
 
 	var filterer chunk.Filterer
-	if i.chunkFilter != nil {
-		filterer = i.chunkFilter.ForRequest(ctx)
+	if f := i.getChunkFilter(); f != nil {
+		filterer = f.ForRequest(ctx)
 	}
-	var err error
-	if filterer != nil {
-		// We need to fetch labels to pass to the filterer, even though we don't look at them in the callback.
-		err = i.forSeriesAndLabels(ctx, fpFilter, filterer, from, through, func(_ labels.Labels, fp model.Fingerprint, chks []index.ChunkMeta) (stop bool) {
-			return addChunksToResult(fp, chks)
-		}, matchers...)
-	} else {
-		err = i.forSeriesNoLabels(ctx, fpFilter, from, through, addChunksToResult, matchers...)
-	}
+	err := i.forSeriesNoLabels(ctx, fpFilter, filterer, from, through, addChunksToResult, matchers...)
 	return res, err
 }
 
@@ -356,8 +454,8 @@ func (i *TSDBIndex) Stats(ctx context.Context, _ string, from, through model.Tim
 		var ls labels.Labels
 		var filterer chunk.Filterer
 		by := make(map[string]struct{})
-		if i.chunkFilter != nil {
-			filterer = i.chunkFilter.ForRequest(ctx)
+		if f := i.getChunkFilter(); f != nil {
+			filterer = f.ForRequest(ctx)
 			if filterer != nil {
 				for _, k := range filterer.RequiredLabelNames() {
 					by[k] = struct{}{}
@@ -365,8 +463,11 @@ func (i *TSDBIndex) Stats(ctx context.Context, _ string, from, through model.Tim
 			}
 		}
 
+		scan := i.reader.NewSeriesScan()
+		defer scan.Close()
+
 		for p.Next() {
-			fp, stats, err := i.reader.ChunkStats(p.At(), int64(from), int64(through), &ls, by)
+			fp, stats, err := scan.ChunkStats(p.At(), int64(from), int64(through), &ls, by)
 			if err != nil {
 				return err
 			}
@@ -432,8 +533,8 @@ func (i *TSDBIndex) Volume(
 	aggregateBySeries := seriesvolume.AggregateBySeries(aggregateBy) || aggregateBy == ""
 	var by map[string]struct{}
 	var filterer chunk.Filterer
-	if i.chunkFilter != nil {
-		filterer = i.chunkFilter.ForRequest(ctx)
+	if f := i.getChunkFilter(); f != nil {
+		filterer = f.ForRequest(ctx)
 	}
 	if !includeAll && (aggregateBySeries || len(targetLabels) > 0) {
 		by = make(map[string]struct{}, len(labelsToMatch))
@@ -451,8 +552,11 @@ func (i *TSDBIndex) Volume(
 
 	return i.forPostings(ctx, fpFilter, from, through, matchers, func(p index.Postings) error {
 		var ls labels.Labels
+		scan := i.reader.NewSeriesScan()
+		defer scan.Close()
+
 		for p.Next() {
-			fp, stats, err := i.reader.ChunkStats(p.At(), int64(from), int64(through), &ls, by)
+			fp, stats, err := scan.ChunkStats(p.At(), int64(from), int64(through), &ls, by)
 			if err != nil {
 				return fmt.Errorf("series volume: %w", err)
 			}

@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/grafana/loki/v3/pkg/indexgateway"
+	"github.com/grafana/loki/v3/pkg/storage/chunk/cache"
 	"github.com/grafana/loki/v3/pkg/storage/chunk/client"
 	"github.com/grafana/loki/v3/pkg/storage/chunk/client/util"
 	"github.com/grafana/loki/v3/pkg/storage/config"
@@ -22,6 +23,7 @@ import (
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/downloads"
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/index"
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/storage"
+	tsdbindex "github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/tsdb/index"
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/uploads"
 )
 
@@ -34,9 +36,6 @@ const (
 	ModeReadOnly = Mode("RO")
 	// ModeWriteOnly is to allow only write operations
 	ModeWriteOnly = Mode("WO")
-	// ModeDisabled is a no-op implementation which does nothing & does not error.
-	// It's used by the blockbuilder which handles index operations independently.
-	ModeDisabled = Mode("NO")
 
 	// FilesystemObjectStoreType holds the periodic config type for the filesystem store
 	FilesystemObjectStoreType = "filesystem"
@@ -57,15 +56,15 @@ const (
 	IndexReaderModeMmap IndexReaderMode = "mmap"
 	// IndexReaderModeStream serves reads via schedulable file I/O so the
 	// runtime can observe blocking.
-	// It is not yet fully implemented and currently delegates calls to a
-	// mmap reader under the hood.
-	// Over time its implementation will be fleshed out until it no longer
-	// depends on the mmap implementation.
 	IndexReaderModeStream IndexReaderMode = "stream"
 )
 
 // DefaultIndexReaderMode is the mode used when none is configured.
 const DefaultIndexReaderMode = IndexReaderModeMmap
+
+// DefaultStreamingIndexMaxIdleFileHandles is the number of idle file handles
+// the stream reader keeps per index file when none is configured.
+const DefaultStreamingIndexMaxIdleFileHandles = tsdbindex.DefaultMaxIdleFileHandles
 
 type Index interface {
 	Close() error
@@ -86,6 +85,8 @@ type IndexShipper interface {
 	TriggerSync() bool
 	// SyncStatus reports the current/last sync status.
 	SyncStatus() indexstore.SyncStatus
+	// EnsureQueryReadiness downloads the missing indexes this IndexShipper owns
+	EnsureQueryReadiness(ctx context.Context) error
 	Stop()
 }
 
@@ -99,12 +100,33 @@ type Config struct {
 	IndexReaderMode          IndexReaderMode           `yaml:"index_reader_mode" category:"experimental"`
 	IndexGatewayClientConfig indexgateway.ClientConfig `yaml:"index_gateway_client"`
 
-	// Temporary experimental feature
-	ShadowIndexGatewayClientConfig indexgateway.ClientConfig `yaml:"shadow_index_gateway_client,omitempty" category:"experimental" doc:"hidden"`
+	StreamingIndexMaxIdleFileHandles uint         `yaml:"streaming_index_max_idle_file_handles" category:"experimental"`
+	PostingsCache                    cache.Config `yaml:"postings_cache" category:"experimental" doc:"description=Experimental. Caches expanded postings for downloaded per-tenant TSDB index files."`
 
 	IngesterName           string
 	Mode                   Mode
 	IngesterDBRetainPeriod time.Duration
+
+	PerIndexOwnership         bool                   `yaml:"-"`
+	TenantFilter              downloads.TenantFilter `yaml:"-"`
+	SkipInitialQueryReadiness bool                   `yaml:"-"`
+	DropFilter                downloads.TenantFilter `yaml:"-"`
+}
+
+// ForPeriod returns the config and the object storage path prefix of the
+// index store of schema period p.
+func (cfg Config) ForPeriod(p config.PeriodConfig) (Config, string) {
+	if !cfg.PerIndexOwnership {
+		return cfg, p.IndexTables.PathPrefix
+	}
+	if p.IndexTables.ShardedPathPrefix != "" {
+		return cfg, p.IndexTables.ShardedPathPrefix
+	}
+	cfg.PerIndexOwnership = false
+	cfg.TenantFilter = nil
+	cfg.SkipInitialQueryReadiness = false
+	cfg.DropFilter = nil
+	return cfg, p.IndexTables.PathPrefix
 }
 
 func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
@@ -113,8 +135,8 @@ func (cfg *Config) RegisterFlags(f *flag.FlagSet) {
 
 // RegisterFlagsWithPrefix registers flags.
 func (cfg *Config) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
+	cfg.PostingsCache.RegisterFlagsWithPrefix(prefix+"shipper.postings-cache.", "", f)
 	cfg.IndexGatewayClientConfig.RegisterFlagsWithPrefix(prefix+"shipper.index-gateway-client", f)
-	cfg.ShadowIndexGatewayClientConfig.RegisterFlagsWithPrefix(prefix+"shipper.shadow-index-gateway-client", f)
 
 	f.StringVar(&cfg.ActiveIndexDirectory, prefix+"shipper.active-index-directory", "", "Directory where ingesters would write index files which would then be uploaded by shipper to configured storage")
 	f.StringVar(&cfg.CacheLocation, prefix+"shipper.cache-location", "", "Cache location for restoring index files from storage for queries")
@@ -125,6 +147,22 @@ func (cfg *Config) RegisterFlagsWithPrefix(prefix string, f *flag.FlagSet) {
 		"Raise this for tenants with large indexes when slow object-storage responses cause downloads to hit the deadline; lower it to fail queries faster when storage is degraded.")
 	f.StringVar((*string)(&cfg.IndexReaderMode), prefix+"shipper.index-reader-mode", string(DefaultIndexReaderMode),
 		"Experimental. Implementation used to read TSDB index files off disk. Supported values: mmap (memory-map the file, the historical default) or stream (experimental, not yet fully implemented).")
+	f.UintVar(&cfg.StreamingIndexMaxIdleFileHandles, prefix+"shipper.streaming-index-max-idle-file-handles", DefaultStreamingIndexMaxIdleFileHandles,
+		"Experimental. Number of idle file handles the stream index reader keeps open per index file. "+
+			"Only applies when -shipper.index-reader-mode=stream. "+
+			"Set to 0 to disable pooling.")
+}
+
+// IndexReaderOptions translates the flat, user-facing config into the reader options it describes.
+func (cfg *Config) IndexReaderOptions() (tsdbindex.ReaderOptions, error) {
+	switch cfg.IndexReaderMode {
+	case IndexReaderModeStream:
+		return tsdbindex.StreamOptions{MaxIdleFileHandles: cfg.StreamingIndexMaxIdleFileHandles}, nil
+	case IndexReaderModeMmap:
+		return tsdbindex.MmapOptions{}, nil
+	default:
+		return nil, fmt.Errorf("invalid shipper.index-reader-mode %q, must be one of mmap|stream", cfg.IndexReaderMode)
+	}
 }
 
 func (cfg *Config) Validate() error {
@@ -133,14 +171,16 @@ func (cfg *Config) Validate() error {
 		cfg.Mode = ModeReadWrite
 	}
 
-	switch cfg.IndexReaderMode {
-	case IndexReaderModeMmap, IndexReaderModeStream:
-	default:
-		return fmt.Errorf("invalid shipper.index-reader-mode %q, must be one of mmap|stream", cfg.IndexReaderMode)
+	if _, err := cfg.IndexReaderOptions(); err != nil {
+		return err
 	}
 
 	if cfg.DownloadTimeout <= 0 {
 		return fmt.Errorf("shipper.download-timeout must be greater than zero, got %s", cfg.DownloadTimeout)
+	}
+
+	if err := cfg.IndexGatewayClientConfig.Validate(); err != nil {
+		return fmt.Errorf("shipper.index-gateway-client: %w", err)
 	}
 
 	return nil
@@ -193,11 +233,7 @@ type indexShipper struct {
 // This is mostly useful on the read path to sync and manage specific index tables within the given table number ranges.
 func NewIndexShipper(prefix string, cfg Config, storageClient client.ObjectClient, limits downloads.Limits,
 	tenantFilter downloads.TenantFilter, open index.OpenIndexFileFunc, tableRangeToHandle config.TableRange, reg prometheus.Registerer, logger log.Logger) (IndexShipper, error) {
-	switch cfg.Mode {
-	case ModeDisabled:
-		return Noop{}, nil
-	case ModeReadOnly, ModeWriteOnly, ModeReadWrite:
-	default:
+	if cfg.Mode != ModeReadOnly && cfg.Mode != ModeWriteOnly && cfg.Mode != ModeReadWrite {
 		return nil, fmt.Errorf("invalid mode: %v", cfg.Mode)
 	}
 	shipper := indexShipper{
@@ -235,12 +271,14 @@ func (s *indexShipper) init(prefix string, storageClient client.ObjectClient, li
 
 	if s.cfg.Mode != ModeWriteOnly {
 		cfg := downloads.Config{
-			CacheDir:          s.cfg.CacheLocation,
-			SyncInterval:      s.cfg.ResyncInterval,
-			CacheTTL:          s.cfg.CacheTTL,
-			QueryReadyNumDays: s.cfg.QueryReadyNumDays,
-			DownloadTimeout:   s.cfg.DownloadTimeout,
-			Limits:            limits,
+			CacheDir:                  s.cfg.CacheLocation,
+			SyncInterval:              s.cfg.ResyncInterval,
+			CacheTTL:                  s.cfg.CacheTTL,
+			QueryReadyNumDays:         s.cfg.QueryReadyNumDays,
+			DownloadTimeout:           s.cfg.DownloadTimeout,
+			Limits:                    limits,
+			SkipInitialQueryReadiness: s.cfg.SkipInitialQueryReadiness,
+			DropFilter:                s.cfg.DropFilter,
 		}
 		downloadsManager, err := downloads.NewTableManager(cfg, s.openIndexFileFunc, indexStorageClient, tenantFilter, tableRangeToHandle, reg, s.logger)
 		if err != nil {
@@ -308,6 +346,13 @@ func (s *indexShipper) TriggerSync() bool {
 	return false
 }
 
+func (s *indexShipper) EnsureQueryReadiness(ctx context.Context) error {
+	if s.downloadsManager != nil {
+		return s.downloadsManager.EnsureQueryReadiness(ctx)
+	}
+	return nil
+}
+
 func (s *indexShipper) SyncStatus() indexstore.SyncStatus {
 	if s.downloadsManager != nil {
 		return s.downloadsManager.SyncStatus()
@@ -338,7 +383,8 @@ func (Noop) ForEach(_ context.Context, _, _ string, _ index.ForEachIndexCallback
 func (Noop) ForEachConcurrent(_ context.Context, _, _ string, _ index.ForEachIndexCallback) error {
 	return nil
 }
-func (Noop) FlushIndexes(_ context.Context) error { return nil }
-func (Noop) TriggerSync() bool                    { return false }
-func (Noop) SyncStatus() indexstore.SyncStatus    { return indexstore.SyncStatus{} }
-func (Noop) Stop()                                {}
+func (Noop) FlushIndexes(_ context.Context) error         { return nil }
+func (Noop) TriggerSync() bool                            { return false }
+func (Noop) SyncStatus() indexstore.SyncStatus            { return indexstore.SyncStatus{} }
+func (Noop) EnsureQueryReadiness(_ context.Context) error { return nil }
+func (Noop) Stop()                                        {}

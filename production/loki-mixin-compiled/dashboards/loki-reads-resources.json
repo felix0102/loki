@@ -64,13 +64,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"query-frontend\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"query-frontend\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -89,6 +89,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -316,7 +317,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -360,13 +361,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/query-frontend\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -422,13 +423,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"query-scheduler\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"query-scheduler\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -447,6 +448,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -674,7 +676,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -718,13 +720,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/query-scheduler\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/query-scheduler\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -780,13 +782,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"querier\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"querier\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -805,6 +807,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -1032,7 +1035,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -1076,13 +1079,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/querier\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/querier\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -1132,7 +1135,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Writes",
+                  "title": "Disk write throughput",
                   "type": "timeseries"
                },
                {
@@ -1179,7 +1182,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Reads",
+                  "title": "Disk read throughput",
                   "type": "timeseries"
                },
                {
@@ -1226,7 +1229,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Space Utilization",
+                  "title": "Disk space utilization",
                   "type": "timeseries"
                }
             ],
@@ -1279,13 +1282,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"index-gateway\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"index-gateway\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -1304,6 +1307,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -1531,7 +1535,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -1575,13 +1579,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/index-gateway\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/index-gateway\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -1631,7 +1635,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Writes",
+                  "title": "Disk write throughput",
                   "type": "timeseries"
                },
                {
@@ -1678,7 +1682,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Reads",
+                  "title": "Disk read throughput",
                   "type": "timeseries"
                },
                {
@@ -1725,7 +1729,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Space Utilization",
+                  "title": "Disk space utilization",
                   "type": "timeseries"
                }
             ],
@@ -1778,13 +1782,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"bloom-gateway\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"bloom-gateway\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -1803,6 +1807,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -2030,7 +2035,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -2074,13 +2079,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/bloom-gateway\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/bloom-gateway\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -2130,7 +2135,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Writes",
+                  "title": "Disk write throughput",
                   "type": "timeseries"
                },
                {
@@ -2177,7 +2182,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Reads",
+                  "title": "Disk read throughput",
                   "type": "timeseries"
                },
                {
@@ -2224,7 +2229,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Disk Space Utilization",
+                  "title": "Disk space utilization",
                   "type": "timeseries"
                }
             ],
@@ -2277,13 +2282,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=~\"ingester|partition-ingester\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=~\"ingester|partition-ingester\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -2302,6 +2307,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -2529,7 +2535,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -2573,13 +2579,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/(.*ingester|partition-ingester).*\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/(.*ingester|partition-ingester).*\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -2635,13 +2641,13 @@
                   "span": 4,
                   "targets": [
                      {
-                        "expr": "count(up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"ruler\"})",
+                        "expr": "label_replace(count by (job) (up{cluster=~\"$cluster\", namespace=~\"$namespace\", container=\"ruler\"}), \"job\", \"$1\", \"job\", \".*/(.*)\")",
                         "format": "time_series",
-                        "legendFormat": "pods",
+                        "legendFormat": "{{job}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Running Pods",
+                  "title": "Running pods",
                   "type": "timeseries"
                },
                {
@@ -2660,6 +2666,7 @@
                               "mode": "none"
                            }
                         },
+                        "noValue": "No OOMs observed in time period 🎉",
                         "thresholds": {
                            "mode": "absolute",
                            "steps": [ ]
@@ -2887,7 +2894,7 @@
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (workingset)",
+                  "title": "Memory (working set)",
                   "tooltip": {
                      "sort": 2
                   },
@@ -2931,13 +2938,13 @@
                   "span": 6,
                   "targets": [
                      {
-                        "expr": "sum by(pod) (go_memstats_heap_inuse_bytes{cluster=~\"$cluster\", job=~\"($namespace)/ruler\"})",
+                        "expr": "sum by(pod) (go_memstats_heap_alloc_bytes{cluster=~\"$cluster\", job=~\"($namespace)/ruler\"})",
                         "format": "time_series",
                         "legendFormat": "{{pod}}",
                         "legendLink": null
                      }
                   ],
-                  "title": "Memory (go heap inuse)",
+                  "title": "Memory (Go heap allocated)",
                   "tooltip": {
                      "sort": 2
                   },

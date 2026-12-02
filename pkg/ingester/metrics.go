@@ -44,6 +44,7 @@ type ingesterMetrics struct {
 	chunkEntries                  prometheus.Histogram
 	chunkSize                     prometheus.Histogram
 	chunkCompressionRatio         prometheus.Histogram
+	indexedChunkBytes             prometheus.Counter
 	chunksPerTenant               *prometheus.CounterVec
 	chunkSizePerTenant            *prometheus.CounterVec
 	chunkAge                      prometheus.Histogram
@@ -72,6 +73,8 @@ type ingesterMetrics struct {
 	flushQueueLength       prometheus.Gauge
 	duplicateLogBytesTotal *prometheus.CounterVec
 	streamsOwnershipCheck  prometheus.Histogram
+
+	instance *instanceMetrics
 }
 
 // setRecoveryBytesInUse bounds the bytes reports to >= 0.
@@ -218,6 +221,11 @@ func newIngesterMetrics(r prometheus.Registerer, metricsNamespace string) *inges
 			Help:      "Compression ratio of chunks (when stored).",
 			Buckets:   prometheus.LinearBuckets(.75, 2, 10),
 		}),
+		indexedChunkBytes: promauto.With(r).NewCounter(prometheus.CounterOpts{
+			Namespace: constants.Loki,
+			Name:      "ingester_indexed_chunk_uncompressed_bytes_total",
+			Help:      "Total uncompressed bytes of stored chunks as recorded in their index entries, rounded to whole KB per chunk.",
+		}),
 		chunksPerTenant: promauto.With(r).NewCounterVec(prometheus.CounterOpts{
 			Namespace: constants.Loki,
 			Name:      "ingester_chunks_stored_total",
@@ -339,5 +347,7 @@ func newIngesterMetrics(r prometheus.Registerer, metricsNamespace string) *inges
 			Name:      "duplicate_log_bytes_total",
 			Help:      "The total number of bytes that were discarded for duplicate log lines.",
 		}, []string{"tenant"}),
+
+		instance: newInstanceMetrics(r),
 	}
 }

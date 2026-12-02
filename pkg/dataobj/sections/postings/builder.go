@@ -67,9 +67,11 @@ func (b *Builder) Type() dataobj.SectionType { return sectionType }
 
 // PrepareBloomColumn initializes the bloom filter for a specific column. Must
 // be called before any ObserveBloomPosting calls for the given
-// (objectPath, sectionIndex, columnName) combination.
-func (b *Builder) PrepareBloomColumn(objectPath string, sectionIndex int64, columnName string, estimatedCardinality uint) {
-	b.blooms.PrepareColumn(objectPath, sectionIndex, columnName, estimatedCardinality)
+// (objectPath, sectionIndex, columnName) combination. shardBuckets is stored
+// on the entry immediately so a prepared-but-unobserved column still records
+// the object's shard factor.
+func (b *Builder) PrepareBloomColumn(objectPath string, sectionIndex int64, columnName string, estimatedCardinality uint, shardBuckets int64) {
+	b.blooms.PrepareColumn(objectPath, sectionIndex, columnName, estimatedCardinality, shardBuckets)
 }
 
 // ObserveLabelPosting records a label posting observation. Multiple
@@ -83,6 +85,13 @@ func (b *Builder) ObserveLabelPosting(obs LabelObservation) {
 // the column has not been prepared via PrepareBloomColumn.
 func (b *Builder) ObserveBloomPosting(obs BloomObservation) error {
 	return b.blooms.Observe(obs)
+}
+
+// PreparePassAllBloomColumn initializes a column whose bloom filter matches
+// every value. Observations of the column update its stream bitmap, time range
+// and size, but never its filter. Call it instead of [Builder.PrepareBloomColumn].
+func (b *Builder) PreparePassAllBloomColumn(objectPath string, sectionIndex int64, columnName string, shardBuckets int64) {
+	b.blooms.PreparePassAllColumn(objectPath, sectionIndex, columnName, shardBuckets)
 }
 
 // BloomBytes returns the marshaled bloom filter bytes for a specific column.

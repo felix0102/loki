@@ -2,6 +2,7 @@ package logql
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"testing"
@@ -15,6 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/grafana/loki/v3/pkg/logproto"
+	logqlmodel "github.com/grafana/loki/v3/pkg/logql/model"
+	"github.com/grafana/loki/v3/pkg/logql/model/stats"
 	"github.com/grafana/loki/v3/pkg/logql/syntax"
 	"github.com/grafana/loki/v3/pkg/storage/stores/shipper/indexshipper/tsdb/index"
 )
@@ -23,6 +26,40 @@ var (
 	nilShardMetrics = NewShardMapperMetrics(nil)
 	nilRangeMetrics = NewRangeMapperMetrics(nil)
 )
+
+func TestDownstreamEngine_Query_ShouldOnlyPropagateMaxQuerySeriesCutoff(t *testing.T) {
+	tests := map[string]struct {
+		opts     EngineOpts
+		expected queryOpts
+	}{
+		"the executing query is never logged, even when the options ask for it": {
+			opts:     EngineOpts{LogExecutingQuery: true},
+			expected: queryOpts{logExecutingQuery: false},
+		},
+		"max query series cutoff is propagated": {
+			opts:     EngineOpts{MaxQuerySeriesCutoff: true},
+			expected: queryOpts{maxQuerySeriesCutoff: true},
+		},
+		"max query series cutoff dry run is propagated": {
+			opts:     EngineOpts{MaxQuerySeriesCutoffDryRun: true},
+			expected: queryOpts{maxQuerySeriesCutoffDryRun: true},
+		},
+		"max query series cutoff is off by default": {
+			opts:     EngineOpts{},
+			expected: queryOpts{},
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			ng := NewDownstreamEngine(tc.opts, MockDownstreamer{}, NoLimits, log.NewNopLogger())
+
+			q, ok := ng.Query(context.Background(), LiteralParams{}).(*query)
+			require.True(t, ok)
+			require.Equal(t, tc.expected, q.opts)
+		})
+	}
+}
 
 func TestMappingEquivalence(t *testing.T) {
 	var (
@@ -61,6 +98,15 @@ func TestMappingEquivalence(t *testing.T) {
 		{`avg_over_time({a=~".+"} | logfmt | unwrap value [1s])`, false, nil},
 		{`avg_over_time({a=~".+"} | logfmt | unwrap value [1s]) by (a)`, true, nil},
 		{`avg_over_time({a=~".+"} | logfmt | unwrap value [1s]) without (stream)`, true, nil},
+		// avg_over_time() by(<unsorted labels>) needs to sort grouping labels
+		// on both side of the legs the avg_over_time() gets decomposed to
+		// (sum_over_time() / count_over_time).
+		{`avg_over_time({a=~".+"} | logfmt | unwrap value [1s]) by (c, a)`, true, nil},
+		// avg_over_time() with "unwrap" and without() grouping gets sharded
+		// by adding a filter to ensure the existence of the unwrap field on
+		// right side of the legs the avg_over_time() gets decomposed to
+		// (sum_over_time() / count_over_time).
+		{`avg_over_time({a=~".+"} | logfmt | unwrap value [1s]) without (stream, level)`, true, nil},
 		{`avg_over_time({a=~".+"} | logfmt | drop level | unwrap value [1s])`, true, nil},
 		{`avg_over_time({a=~".+"} | logfmt | drop level | unwrap value [1s]) without (stream)`, true, nil},
 		// outer sum around a non-additive range aggregation with label
@@ -96,10 +142,17 @@ func TestMappingEquivalence(t *testing.T) {
 		{`first_over_time({a=~".+"} | logfmt | unwrap value [1s]) by (a)`, false, []string{ShardFirstOverTime}},
 		{`first_over_time({a=~".+"} | logfmt | unwrap value [1s] offset 2s) by (a)`, false, []string{ShardFirstOverTime}},
 		{`first_over_time({a=~".+"} | logfmt | unwrap value [1s] offset -2s) by (a)`, false, []string{ShardFirstOverTime}},
+		// window wider than step: the range vector selector overlaps across steps, so a
+		// grouped, sharded first/last_over_time must reuse the same picked sample across
+		// several consecutive output steps instead of matching it to a single one.
+		{`first_over_time({a=~".+"} | logfmt | unwrap value [5s]) by (a)`, false, []string{ShardFirstOverTime}},
+		{`first_over_time({a=~".+"} | logfmt | unwrap value [5s] offset 2s) by (a)`, false, []string{ShardFirstOverTime}},
 		{`last_over_time({a=~".+"} | logfmt | unwrap value [1s])`, false, []string{ShardLastOverTime}},
 		{`last_over_time({a=~".+"} | logfmt | unwrap value [1s]) by (a)`, false, []string{ShardLastOverTime}},
 		{`last_over_time({a=~".+"} | logfmt | unwrap value [1s] offset 2s) by (a)`, false, []string{ShardLastOverTime}},
 		{`last_over_time({a=~".+"} | logfmt | unwrap value [1s] offset -2s) by (a)`, false, []string{ShardLastOverTime}},
+		{`last_over_time({a=~".+"} | logfmt | unwrap value [5s]) by (a)`, false, []string{ShardLastOverTime}},
+		{`last_over_time({a=~".+"} | logfmt | unwrap value [5s] offset 2s) by (a)`, false, []string{ShardLastOverTime}},
 		// topk prefers already-seen values in tiebreakers. Since the test data generates
 		// the same log lines for each series & the resulting promql.Vectors aren't deterministically
 		// sorted by labels, we don't expect this to pass.
@@ -968,4 +1021,40 @@ and
   >
     10`
 	assert.Equal(t, expected, got)
+}
+
+// partialResultDownstreamer returns the results of the shards that completed
+// together with the error of the one that failed, as instance.For does.
+type partialResultDownstreamer struct {
+	results []logqlmodel.Result
+	err     error
+}
+
+func (d partialResultDownstreamer) Downstream(_ context.Context, _ []DownstreamQuery, _ Accumulator) ([]logqlmodel.Result, error) {
+	return d.results, d.err
+}
+
+// TestDownstreamEvaluator_KeepsCompletedShardUsageOnError covers a single
+// Downstream call where one shard completed and another failed: the completed
+// shard's usage must still reach the discarded-work context, since the engine drops
+// the results along with the error.
+func TestDownstreamEvaluator_KeepsCompletedShardUsageOnError(t *testing.T) {
+	const shardABytes = 4096
+
+	discardedWork, ctx := stats.NewDiscardedWorkContext(context.Background())
+
+	ev := DownstreamEvaluator{Downstreamer: partialResultDownstreamer{
+		// Shard A completed; shard B failed and contributed no result.
+		results: []logqlmodel.Result{{
+			Statistics: stats.Result{
+				Querier: stats.Querier{Store: stats.Store{Chunk: stats.Chunk{DecompressedBytes: shardABytes}}},
+			},
+		}},
+		err: errors.New("shard B failed"),
+	}}
+
+	res, err := ev.Downstream(ctx, []DownstreamQuery{{}, {}}, nil)
+	require.Error(t, err)
+	require.Nil(t, res)
+	require.Equal(t, int64(shardABytes), discardedWork.Result().Querier.Store.Chunk.DecompressedBytes)
 }

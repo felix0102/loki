@@ -1,12 +1,6 @@
 package postings
 
-import (
-	"bytes"
-	"cmp"
-
-	"github.com/apache/arrow-go/v18/arrow"
-	"github.com/apache/arrow-go/v18/arrow/array"
-)
+import "cmp"
 
 // CompareRows defines the physical row order of a postings section and the
 // merge order across sections. It reports whether row [a] sorts before (<0),
@@ -37,6 +31,8 @@ type Row struct {
 	UncompressedSize int64
 	MinTimestamp     int64 // unix nanos
 	MaxTimestamp     int64 // unix nanos
+	MinShardBucket   uint32
+	MaxShardBucket   uint32
 }
 
 // LabelEntry converts the Row to a [LabelEntry]. The caller should only call
@@ -52,6 +48,8 @@ func (r Row) LabelEntry() LabelEntry {
 		MinTimestamp:     r.MinTimestamp,
 		MaxTimestamp:     r.MaxTimestamp,
 		UncompressedSize: r.UncompressedSize,
+		MinShardBucket:   r.MinShardBucket,
+		MaxShardBucket:   r.MaxShardBucket,
 	}
 }
 
@@ -85,6 +83,8 @@ func (e LabelEntry) Row() Row {
 		MinTimestamp:     e.MinTimestamp,
 		MaxTimestamp:     e.MaxTimestamp,
 		UncompressedSize: e.UncompressedSize,
+		MinShardBucket:   e.MinShardBucket,
+		MaxShardBucket:   e.MaxShardBucket,
 	}
 }
 
@@ -103,82 +103,4 @@ func (e BloomEntry) Row() Row {
 		MaxTimestamp:     e.MaxTimestamp,
 		UncompressedSize: e.UncompressedSize,
 	}
-}
-
-// ColumnIndex maps Arrow field names to column indices within a
-// [arrow.RecordBatch]. Build one with [BuildColumnIndex] and reuse it across
-// rows decoded from the same schema.
-type ColumnIndex map[string]int
-
-// BuildColumnIndex constructs a [ColumnIndex] from an Arrow schema. The
-// returned index can be passed to [DecodeRow] for efficient per-row decoding.
-func BuildColumnIndex(schema *arrow.Schema) ColumnIndex {
-	idx := make(ColumnIndex, len(schema.Fields()))
-	for i, field := range schema.Fields() {
-		idx[field.Name] = i
-	}
-	return idx
-}
-
-// DecodeRow decodes a single row at rowIndex from an Arrow [arrow.RecordBatch]
-// into a [Row]. Binary column values (StreamIDBitmap, BloomFilter) are copied
-// so the returned Row does not retain references to the batch's memory.
-//
-// Columns are looked up by field name via the provided [ColumnIndex]; missing
-// or null values are left at their zero value.
-func DecodeRow(batch arrow.RecordBatch, columns ColumnIndex, rowIndex int) Row {
-	var result Row
-
-	getColumn := func(name string) arrow.Array {
-		if idx, ok := columns[name]; ok {
-			return batch.Column(idx)
-		}
-		return nil
-	}
-
-	if col := getColumn("kind.int64"); col != nil && !col.IsNull(rowIndex) {
-		result.Kind = PostingKind(col.(*array.Int64).Value(rowIndex))
-	}
-
-	if col := getColumn("object_path.utf8"); col != nil && !col.IsNull(rowIndex) {
-		result.ObjectPath = col.(*array.String).Value(rowIndex)
-	}
-
-	if col := getColumn("shard_buckets.int64"); col != nil && !col.IsNull(rowIndex) {
-		result.ShardBuckets = col.(*array.Int64).Value(rowIndex)
-	}
-
-	if col := getColumn("section_index.int64"); col != nil && !col.IsNull(rowIndex) {
-		result.SectionIndex = col.(*array.Int64).Value(rowIndex)
-	}
-
-	if col := getColumn("column_name.utf8"); col != nil && !col.IsNull(rowIndex) {
-		result.ColumnName = col.(*array.String).Value(rowIndex)
-	}
-
-	if col := getColumn("label_value.utf8"); col != nil && !col.IsNull(rowIndex) {
-		result.LabelValue = col.(*array.String).Value(rowIndex)
-	}
-
-	if col := getColumn("stream_id_bitmap.binary"); col != nil && !col.IsNull(rowIndex) {
-		result.StreamIDBitmap = bytes.Clone(col.(*array.Binary).Value(rowIndex))
-	}
-
-	if col := getColumn("bloom_filter.binary"); col != nil && !col.IsNull(rowIndex) {
-		result.BloomFilter = bytes.Clone(col.(*array.Binary).Value(rowIndex))
-	}
-
-	if col := getColumn("uncompressed_size.int64"); col != nil && !col.IsNull(rowIndex) {
-		result.UncompressedSize = col.(*array.Int64).Value(rowIndex)
-	}
-
-	if col := getColumn("min_timestamp.timestamp"); col != nil && !col.IsNull(rowIndex) {
-		result.MinTimestamp = int64(col.(*array.Timestamp).Value(rowIndex))
-	}
-
-	if col := getColumn("max_timestamp.timestamp"); col != nil && !col.IsNull(rowIndex) {
-		result.MaxTimestamp = int64(col.(*array.Timestamp).Value(rowIndex))
-	}
-
-	return result
 }

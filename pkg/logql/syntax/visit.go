@@ -16,7 +16,10 @@ type SampleExprVisitor interface {
 	VisitBinOp(*BinOpExpr)
 	VisitVectorAggregation(*VectorAggregationExpr)
 	VisitRangeAggregation(*RangeAggregationExpr)
+	VisitLabelAggregation(*LabelAggregationExpr)
+	VisitCountDistinctSketch(*CountDistinctSketchExpr)
 	VisitLabelReplace(*LabelReplaceExpr)
+	VisitHistogramFunc(*HistogramFuncExpr)
 	VisitLiteral(*LiteralExpr)
 	VisitVector(*VectorExpr)
 }
@@ -63,6 +66,9 @@ type DepthFirstTraversal struct {
 	VisitMatchersFn               func(v RootVisitor, e *MatchersExpr)
 	VisitPipelineFn               func(v RootVisitor, e *PipelineExpr)
 	VisitRangeAggregationFn       func(v RootVisitor, e *RangeAggregationExpr)
+	VisitLabelAggregationFn       func(v RootVisitor, e *LabelAggregationExpr)
+	VisitCountDistinctSketchFn    func(v RootVisitor, e *CountDistinctSketchExpr)
+	VisitHistogramFuncFn          func(v RootVisitor, e *HistogramFuncExpr)
 	VisitVectorFn                 func(v RootVisitor, e *VectorExpr)
 	VisitVectorAggregationFn      func(v RootVisitor, e *VectorAggregationExpr)
 }
@@ -261,6 +267,42 @@ func (v *DepthFirstTraversal) VisitRangeAggregation(e *RangeAggregationExpr) {
 	}
 	if v.VisitRangeAggregationFn != nil {
 		v.VisitRangeAggregationFn(v, e)
+	} else {
+		e.Left.Accept(v)
+	}
+}
+
+// VisitLabelAggregation implements RootVisitor.
+func (v *DepthFirstTraversal) VisitLabelAggregation(e *LabelAggregationExpr) {
+	if e == nil {
+		return
+	}
+	if v.VisitLabelAggregationFn != nil {
+		v.VisitLabelAggregationFn(v, e)
+	} else {
+		e.Left.Accept(v)
+	}
+}
+
+// VisitCountDistinctSketch implements RootVisitor.
+func (v *DepthFirstTraversal) VisitCountDistinctSketch(e *CountDistinctSketchExpr) {
+	if e == nil {
+		return
+	}
+	if v.VisitCountDistinctSketchFn != nil {
+		v.VisitCountDistinctSketchFn(v, e)
+	} else {
+		e.Left.Accept(v)
+	}
+}
+
+// VisitHistogramFunc implements RootVisitor.
+func (v *DepthFirstTraversal) VisitHistogramFunc(e *HistogramFuncExpr) {
+	if e == nil {
+		return
+	}
+	if v.VisitHistogramFuncFn != nil {
+		v.VisitHistogramFuncFn(v, e)
 	} else {
 		e.Left.Accept(v)
 	}

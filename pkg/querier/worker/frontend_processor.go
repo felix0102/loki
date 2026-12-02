@@ -9,6 +9,7 @@ import (
 	"github.com/go-kit/log"
 	"github.com/go-kit/log/level"
 	"github.com/grafana/dskit/backoff"
+	"github.com/grafana/dskit/grpcutil"
 	"github.com/grafana/dskit/httpgrpc"
 	"github.com/pkg/errors"
 	"google.golang.org/grpc"
@@ -25,13 +26,14 @@ var (
 	}
 )
 
-func newFrontendProcessor(cfg Config, handler RequestHandler, log log.Logger, codec RequestCodec) processor {
+func newFrontendProcessor(cfg Config, handler RequestHandler, log log.Logger, metrics *Metrics, codec RequestCodec) processor {
 	return &frontendProcessor{
 		log:            log,
 		handler:        handler,
 		codec:          codec,
 		maxMessageSize: cfg.NewQueryFrontendGRPCClientConfig.MaxSendMsgSize,
 		querierID:      cfg.QuerierID,
+		metrics:        metrics,
 	}
 }
 
@@ -42,6 +44,7 @@ type frontendProcessor struct {
 	codec          RequestCodec
 	maxMessageSize int
 	querierID      string
+	metrics        *Metrics
 
 	log log.Logger
 }
@@ -71,6 +74,14 @@ func (fp *frontendProcessor) processQueriesOnSingleStream(ctx context.Context, c
 		}
 
 		if err := fp.process(c); err != nil {
+			if grpcutil.IsCanceled(err) {
+				// The query-frontend closes the stream to cancel the query this worker is running. That is routine,
+				// so reconnect at once instead of backing off.
+				level.Debug(fp.log).Log("msg", "query-frontend closed the stream to cancel a query, reconnecting", "address", address)
+				backoff.Reset()
+				continue
+			}
+
 			level.Error(fp.log).Log("msg", "error processing requests", "address", address, "err", err)
 			backoff.Wait()
 			continue
@@ -119,6 +130,9 @@ func (fp *frontendProcessor) process(c frontendv1pb.Frontend_ProcessClient) erro
 }
 
 func (fp *frontendProcessor) runRequest(ctx context.Context, request *httpgrpc.HTTPRequest, statsEnabled bool, sendResponse func(response *httpgrpc.HTTPResponse, stats *querier_stats.Stats) error) {
+	fp.metrics.inflightRequests.Inc()
+	defer fp.metrics.inflightRequests.Dec()
+
 	ctx, queueSpan := tracer.Start(
 		httpgrpcutil.ExtractSpanFromHTTPRequest(ctx, request),
 		"frontend_processor_runRequest",

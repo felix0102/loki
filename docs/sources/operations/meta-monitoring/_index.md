@@ -11,6 +11,18 @@ As part of your Loki implementation, you will also want to monitor your Loki clu
 
 As a best practice, you should collect data about Loki in a separate instance of Loki, Prometheus, and Grafana. For example, send your Loki cluster data to a [Grafana Cloud account](https://grafana.com/products/cloud/). This will let you troubleshoot a broken Loki cluster from a working one.
 
+The following diagram shows this recommended setup. Your production Loki cluster sends its own metrics and logs to a separate monitoring stack, so that stack stays available even if the production cluster has a problem:
+
+{{< mermaid >}}
+flowchart LR
+    LokiCluster["Your Loki cluster"]
+    MonitoringStack["Separate Prometheus/Mimir and Loki instance, or Grafana Cloud"]
+    Grafana["Grafana with mixin dashboards and alerts"]
+
+    LokiCluster -->|"scraped metrics + shipped logs"| MonitoringStack
+    MonitoringStack --> Grafana
+{{< /mermaid >}}
+
 Loki exposes the following observability data about itself:
 
 - **Metrics**: Loki provides a `/metrics` endpoint that sends information about Loki in Prometheus format. These metrics provide aggregated metrics of the health of your Loki cluster, allowing you to observe query response times, etc. Each Loki component sends its own metrics, allowing for fine-grained monitoring of the health of your Loki cluster. For more information about the metrics Loki exposes, refer to [metrics](#loki-metrics). It is important to keep [metrics cardinality](#metrics-cardinality) in mind when running a large distributed Loki cluster.
@@ -21,16 +33,18 @@ Loki exposes the following observability data about itself:
 
 There are three primary components to monitoring Loki:
 
-1. [Kubernetes Monitoring Helm](https://github.com/grafana/k8s-monitoring-helm/): The Kubernetes Monitoring Helm chart provides a comprehensive monitoring solution for Kubernetes clusters. It also provides direct integrations for monitoring the full LGTM (Loki, Grafana, Tempo and Mimir) stack. To learn how to deploy the Kubernetes Monitoring Helm chart, refer to [deploy meta-monitoring](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/deploy).
+1. [Kubernetes Monitoring Helm](https://github.com/grafana/k8s-monitoring-helm/): The Kubernetes Monitoring Helm chart provides a comprehensive monitoring solution for Kubernetes clusters. It also provides direct integrations for monitoring the full LGTM (Loki, Grafana, Tempo and Mimir) stack. To learn how to deploy the Kubernetes Monitoring Helm chart, refer to [deploy meta-monitoring](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/deploy). That page covers the current chart 4.x line. If you need to stay on the maintained 3.8.x stable line instead, refer to [deploy meta-monitoring with chart version 3](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/deploy-chart-v3).
 
 1. [Grafana Cloud account](https://grafana.com/products/cloud/) or a separate LGTM stack: The data collected from the Loki cluster can be sent to a Grafana Cloud account or a separate LGTM stack. We recommend using Grafana Cloud since it is Grafana Lab's responsibility to maintain the availability and performance of the Grafana Cloud services.
 
 1. [The Loki mixin](https://github.com/grafana/loki/tree/main/production/loki-mixin-compiled): is an opinionated set of dashboards, alerts, and recording rules to monitor your Loki cluster. The mixin provides a comprehensive package for monitoring Loki in production. You can install the mixin into a Grafana instance. To install the Loki mixin, follow [these directions](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/mixins).
 
+If you run Loki in monolithic mode without the Kubernetes Monitoring Helm chart, refer to [Single binary meta-monitoring](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/single-binary/) for an alternative setup.
+
 You should also plan separately for infrastructure-level monitoring, to monitor the capacity or throughput of your storage provider, for example, or your networking layer.
 
 - [MinIO](https://min.io/docs/minio/linux/operations/monitoring/collect-minio-metrics-using-prometheus.html)
-- [Kubernetes](https://grafana.com/docs/grafana-cloud/monitor-infrastructure/kubernetes-monitoring/)
+- [Kubernetes](https://grafana.com/docs/grafana-cloud/observe-and-act/monitor-infrastructure/kubernetes-monitoring/)
 
 The Kubernetes Monitoring Helm chart Grafana Labs uses to monitor Loki also provides these features out of the box with Kubernetes monitoring enabled by default. You can choose which of these features to enable or disable based on how much data you want to collect and your meta-monitoring budget.
 
@@ -50,10 +64,10 @@ Both Grafana Loki and Alloy expose a `/metrics` endpoint that expose Prometheus 
 
 All components of Loki expose the following metrics:
 
-| Metric Name                        | Metric Type | Description                                                                                                                  |
+| Metric Name                        | Metric Type |Description                                                              |
 | ---------------------------------- | ----------- | ----------------------------------------------------------------------- |
 | `loki_internal_log_messages_total` | Counter     | Total number of log messages created by Loki itself.                    |
-| `loki_request_duration_seconds`    | Histogram   | Number of received HTTP requests.                                       |
+| `loki_request_duration_seconds`    | Histogram   | Time, in seconds, spent serving HTTP requests. Use the `_count` and `_bucket` suffixes to derive request rate and latency percentiles. |
 
 For a deeper look at which metrics are most important for detecting negative trends and abnormal behavior, refer to [Key metrics for monitoring Loki](https://grafana.com/docs/loki/<LOKI_VERSION>/operations/meta-monitoring/metrics/).
 
@@ -73,7 +87,7 @@ exposed by Alloy at its `/metrics` endpoint.
 
 Some metrics carry labels that increase cardinality in large environments:
 
-- **Client-side:** Alloy and Promtail emit per-file metrics using a `filename` label. In environments with many tracked files, this can produce a large number of unique time series.
+- **Client-side:** Alloy emits per-file metrics using a `filename` label. In environments with many tracked files, this can produce a large number of unique time series.
 - **Server-side:** Loki metrics such as `loki_discarded_samples_total` and `loki_ingester_chunks_stored_total` include a `tenant` label. Multi-tenant deployments with many tenants see proportional cardinality growth.
 
 The Kubernetes Monitoring Helm chart includes metric relabeling rules to manage cardinality. If you auto-scale Loki components, be aware that each new pod adds its own set of per-instance time series.
@@ -84,10 +98,13 @@ Loki emits a `metrics.go` log line from the Querier, Query frontend and Ruler co
 
 Example log
 
-`level=info ts=2024-03-11T13:44:10.322919331Z caller=metrics.go:143 component=frontend org_id=mycompany latency=fast query="sum(count_over_time({kind=\"auditing\"} | json | user_userId =`` [1m]))" query_type=metric range_type=range length=10m0s start_delta=10m10.322900424s end_delta=10.322900663s step=1s duration=47.61044ms status=200 limit=100 returned_lines=0 throughput=9.8MB total_bytes=467kB total_entries=1 queue_time=0s subqueries=2 cache_chunk_req=1 cache_chunk_hit=1 cache_chunk_bytes_stored=0 cache_chunk_bytes_fetched=14394 cache_index_req=19 cache_index_hit=19 cache_result_req=1 cache_result_hit=1`
+`level=info ts=2026-08-14T13:44:10.322919331Z caller=metrics.go:285 component=frontend org_id=mycompany latency=fast query="sum(count_over_time({kind=\"auditing\"} | json | user_userId =`` [1m]))" query_hash=3897857977 query_type=metric range_type=range length=10m0s start_delta=10m10.322900424s end_delta=10.322900663s step=1s duration=47.61044ms status=200 limit=100 returned_lines=0 throughput=9.8MB total_bytes=467kB total_lines=8734 post_filter_lines=1 total_entries=1 queue_time=0s splits=2 shards=0 cache_chunk_req=1 cache_chunk_hit=1 cache_chunk_bytes_fetched=14394 cache_index_req=19 cache_index_hit=19 cache_result_req=1 cache_result_hit=1`
 
-You can use the query-frontend `metrics.go` lines to understand a query’s overall performance. The `metrics.go` line output by the Queriers contains the same information as the Query frontend but is often more helpful in understanding and troubleshooting query performance. This is largely because it can tell you how the querier spent its time executing the subquery. Here are the most useful stats:
+This example is shortened. A real `metrics.go` line contains many more fields, including per-ingester, index, and cache timing statistics.
 
+You can use the query-frontend `metrics.go` lines to understand a query’s overall performance. The `metrics.go` line output by the Queriers contains the same information as the Query frontend but is often more helpful in understanding and troubleshooting query performance. This is largely because it can tell you how the querier spent its time executing the subquery. Loki also tags each line with a `component` field so you can tell them apart: `component=frontend` for Query Frontend lines, `component=querier` for Querier lines, and `component=ruler` (with an additional `evaluation_mode` field) for Ruler lines. Here are the most useful stats:
+
+- **query_hash**: a hash of the query text; use it to correlate a query's Query Frontend and Querier log lines
 - **total_bytes**: how many total bytes the query processed
 - **duration**: how long the query took to execute
 - **throughput**: total_bytes/duration
@@ -110,3 +127,5 @@ To change the configuration for Loki logging levels, update log_level configurat
 # CLI flag: -log.level
 [log_level: <string> | default = "info"]
 ```
+
+You can also change the log level of a running Loki process at runtime, without restarting it, using the [`/log_level` HTTP endpoint](https://grafana.com/docs/loki/<LOKI_VERSION>/reference/loki-http-api/#change-log-level). This can be useful for temporarily enabling debug logging while troubleshooting an incident. In microservices mode, the `/log_level` endpoint is exposed by each component individually.
